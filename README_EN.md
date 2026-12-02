@@ -49,13 +49,15 @@ flowchart LR
 | `acb_gpt_send` | Message a ChatGPT conversation and return the reply |
 | `acb_projects` | List the app's projects |
 | `acb_open` | Show a conversation in the app so you can watch it |
-| `acb_status` | Check that the app can be reached |
+| `acb_rename` | Rename a ChatGPT or Codex conversation |
+| `acb_archive` | Archive or restore (unarchive) a ChatGPT or Codex conversation |
+| `acb_status` | Check that the app can be reached, returning caller and process info |
 
 ## What affects you
 
 | Operation | Takes the foreground and keyboard focus | Switches the page the app shows |
 |---|---|---|
-| Other Codex tools; listing and reading; `acb_projects`, `acb_status` | No | No |
+| Other Codex tools; listing and reading; `acb_rename`, `acb_archive`, `acb_projects`, `acb_status` | No | No |
 | `acb_codex_approval`, `acb_codex_approval_answer` | Usually no, as for `acb_gpt_history`: a window closed in the tray is opened and the foreground given back; a fully covered window is brought above the others for the read (without activating it) and put back; if the app takes the foreground when the button is pressed, ACB gives it back at once | While Codex waits for your approval, yes: the conversation is shown to read the card; otherwise neither the page nor the window is touched |
 | `acb_gpt_send` | No: the message is sent in the background | Yes: before sending, the conversation is shown to read the reply text |
 | `acb_gpt_read` with `page: true` | No | Yes: the conversation is shown to read the reply text |
@@ -126,8 +128,8 @@ A send waits up to 240 seconds by default. Set the client's tool timeout to 300 
 
 - ChatGPT shows your messages as ordinary user messages.
 - The app's record of a conversation usually keeps only a placeholder for each reply; the text is read from the page. Reading the page needs the ChatGPT window **visible on screen**: behind other windows or partly covered is fine, fully covered (say, by a full-screen video) or on another virtual desktop is not, because the app then stops updating the page. ACB checks this before reading the page. If the page cannot be read, the send still succeeds; the result marks `replyOnPage` with the reason, and `acb_gpt_read` with `page: true` reads it later.
-- The page shows no conversation ID, so ACB confirms it shows the turn to read by the conversation's title and its prompts: the last prompts on the page must be those of the turns the app lists. If another ChatGPT conversation the app lists has the same title, or the recent prompts repeat in a cycle (say Q, R, Q, R, where a page stuck at an older state would look the same), the reply cannot be read from the page (`WINDOW`). In the first case, rename one of them.
-- **Speed**: the app records a ChatGPT turn up to a minute after the reply ends. With the window visible, `acb_gpt_send` returns as soon as the page shows the finished reply (usually within 10-20 seconds), with `turnId: null` for now; until the app records the turn, `acb_gpt_read` in the same ACB process returns it as the newest turn. Without a visible window, ACB waits for the app to record it, about a minute. `acb_gpt_create` always waits for the app to list the new conversation, about a minute.
+- The page shows no conversation ID, so ACB confirms it shows the turn to read by the conversation's title and its prompts: the last prompts on the page must be those of the turns the app lists. If another ChatGPT conversation the app lists has the same title, or the recent prompts repeat in a cycle (say Q, R, Q, R, where a page stuck at an older state would look the same), the reply cannot be read from the page (`WINDOW`). In the first case, rename one of them with `acb_rename`.
+- **Speed**: the app records a ChatGPT turn up to a minute after the reply ends. With the window visible, `acb_gpt_send` returns as soon as the page shows the finished reply (usually within 10-20 seconds), with `turnId: null` for now; until the app records the turn, `acb_gpt_read` in the same ACB process returns it as the newest turn. Without a visible window, ACB waits for the app to record it, about a minute. `acb_gpt_create` waits for the app to list the new conversation (and by default for the first reply; with `wait: false` it returns once recognized, and you can read the reply later with `acb_gpt_read`).
 - After the ChatGPT window has been fully covered or minimized for a long time, the app slows down its background page, and a message can take about a minute to go out.
 - If the new-chat page holds a draft you have not sent, starting a ChatGPT conversation is refused rather than overwriting it.
 - **Reading history**: the app returns only the newest five turns, and mostly placeholders for replies. `acb_gpt_history` reads the page instead: it scrolls up step by step and joins the steps by the page elements' IDs, so equal turns are not confused. At its top the page loads older messages; ACB waits for them, back to the start of the conversation. It takes about 5 seconds for 10 turns and 20 seconds for 50. Texts are as the page shows them (Markdown you typed comes out rendered) and turns carry no IDs. For when you are away, it opens the window if the app does not run or stays in the tray (waiting up to 10 seconds), and brings a covered window up while it reads. The screen must stay unlocked and the display on: the app does not update the page otherwise. `acb_gpt_read` with `page: true` still needs a visible window and the page at its end; it does not open, raise or scroll the window. Use `acb_gpt_history` when those are needed. A transient page error is retried once after a short pause, without sending another message.

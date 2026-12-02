@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { opensWith, promptOf, statusOf, toConversation, toTurn } from '../src/turns.ts';
+import { hasBudgetStub, isOpeningStub, opensWith, promptOf, statusOf, toConversation, toTurn } from '../src/turns.ts';
 import { CALLER, CODEX, delegatedTurn, userTurn } from './fake-app.ts';
 
 test('a user message opens the turn and the final answer is its reply', () => {
@@ -61,20 +61,64 @@ test('status distinguishes a running turn from one waiting for the user', () => 
   assert.equal(statusOf({ status: 'active', activeFlags: ['waitingOnApproval'] }), 'needsUser');
 });
 
-test('a conversation lists its turns oldest first', () => {
-  const conversation = toConversation({
+test('a conversation lists its turns oldest first and exposes waitingFor when active', () => {
+  const idle = toConversation({
     id: CODEX,
     kind: 'codex',
     title: 'T',
     status: 'idle',
-    activeFlags: [],
+    activeFlags: ['waitingOnApproval'],
     cwd: null,
     turns: [userTurn('new', 'second'), userTurn('old', 'first')],
     nextCursor: 'c',
   });
   assert.deepEqual(
-    conversation.turns.map((turn) => turn.turnId),
+    idle.turns.map((turn) => turn.turnId),
     ['old', 'new'],
   );
-  assert.equal(conversation.nextCursor, 'c');
+  assert.equal(idle.nextCursor, 'c');
+  assert.deepEqual(idle.waitingFor, []);
+
+  const active = toConversation({
+    id: CODEX,
+    kind: 'codex',
+    title: 'T',
+    status: 'active',
+    activeFlags: ['waitingOnUserInput'],
+    cwd: null,
+    turns: [],
+    nextCursor: null,
+  });
+  assert.deepEqual(active.waitingFor, ['waitingOnUserInput']);
+});
+
+test('isOpeningStub distinguishes budget summary stubs from >20k truncated delegations', () => {
+  const budgetStub = {
+    id: 't1',
+    status: 'completed',
+    error: null,
+    items: [{ id: 'fco-1', type: 'functionCallOutput', truncated: true, preview: 'send_message_to_thread' }],
+  };
+  const answerStub = {
+    id: 't3',
+    status: 'completed',
+    error: null,
+    items: [
+      { type: 'userMessage', content: [{ type: 'text', text: 'Q' }] },
+      { id: 'msg-1', type: 'agentMessage', truncated: true, preview: 'Partial reply' },
+    ],
+  };
+  const truncatedPrompt = {
+    id: 't2',
+    status: 'completed',
+    error: null,
+    items: [{ type: 'functionCallOutput', output: { text: '<codex_delegation><input>hi', truncated: true } }],
+  };
+  assert.equal(isOpeningStub(budgetStub), true);
+  assert.equal(hasBudgetStub(budgetStub), true);
+  assert.equal(hasBudgetStub(answerStub), true);
+  assert.equal(toTurn(answerStub).reply, 'Partial reply');
+  assert.equal(toTurn(answerStub).truncated, true);
+  assert.equal(isOpeningStub(truncatedPrompt), false);
+  assert.equal(hasBudgetStub(truncatedPrompt), false);
 });

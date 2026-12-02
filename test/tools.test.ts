@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createGpt, listGpt, type Page, readGpt, sendGpt } from '../src/chatgpt.ts';
-import { answerApproval, createCodex, listCodex, readApproval, sendCodex } from '../src/codex.ts';
+import { answerApproval, createCodex, listCodex, readApproval, readCodex, sendCodex } from '../src/codex.ts';
 import { AcbError } from '../src/errors.ts';
 import { type ApprovalCard, type PageState, WindowsHelper } from '../src/helper.ts';
-import { CODEX, FakeApp, type FakeThread, GPT, userTurn } from './fake-app.ts';
+import { CODEX, delegatedTurn, FakeApp, type FakeThread, GPT, userTurn } from './fake-app.ts';
 
 /** Options waiting up to two seconds from the moment they are used. */
 const fast = {
@@ -215,7 +215,61 @@ test('a new ChatGPT conversation is found by its first message and titled after 
   assert.deepEqual(page.chats, ['Start here']);
   assert.equal(created.conversationId, '6adc9087-70c4-83e8-8f06-000000000001');
   assert.equal(created.title, 'My title');
-  assert.equal(created.turn.reply, 'ok');
+  assert.equal(created.turn?.reply, 'ok');
+});
+
+test('createGpt releases page.run while recognize polls and supports wait: false', async () => {
+  const app = new FakeApp();
+  app.add({ id: GPT, kind: 'chatgpt', title: 'Existing' });
+  const page = fakePage(app);
+  let resolveList!: () => void;
+  const unblockList = new Promise<void>((resolve) => {
+    resolveList = resolve;
+  });
+  let resolveStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve;
+  });
+  const baseStart = page.startChat.bind(page);
+  page.startChat = async (prompt) => {
+    await baseStart(prompt);
+    resolveStarted();
+  };
+  const baseList = app.listThreads.bind(app);
+  let calls = 0;
+  app.listThreads = async () => {
+    if (++calls === 2) await unblockList;
+    return baseList();
+  };
+  app.answerAfterReads = Number.POSITIVE_INFINITY;
+
+  const creating = createGpt(app, page, { prompt: 'New async', wait: false }, fast);
+  await started;
+  let otherPageRan = false;
+  await page.run(async () => {
+    otherPageRan = true;
+  });
+  assert.equal(otherPageRan, true, 'page.run is free while createGpt waits for listThreads');
+  resolveList();
+  const created = await creating;
+  assert.equal(created.turn, null);
+  assert.equal(created.conversationId, '6adc9087-70c4-83e8-8f06-000000000001');
+});
+
+test('readCodex hydrates deep turn prompts split behind nextItemCursor and recovers stubbed replies', async () => {
+  const app = new FakeApp();
+  const deep = delegatedTurn('t2', 'Inspect module', 'done');
+  const extraSteps = Array.from({ length: 10 }, (_, index) => ({ type: 'commandExecution', text: `cmd-${index}` }));
+  deep.items.splice(1, 0, ...extraSteps);
+  const stubbed = delegatedTurn('t1', 'Earlier task', 'full recovered reply longer than ten chars');
+  app.add({ id: CODEX, kind: 'codex', title: 'Deep', turns: [deep, stubbed] });
+  app.maxItemsPerTurn = 4;
+  app.truncateOutputsAfterTurns = 1;
+  const conversation = await readCodex(app, CODEX, { turns: 2 });
+  assert.equal(conversation.turns[0].prompt, 'Earlier task');
+  assert.equal(conversation.turns[0].reply, 'full recovered reply longer than ten chars');
+  assert.equal(conversation.turns[1].prompt, 'Inspect module');
+  assert.equal(conversation.turns[1].reply, 'done');
 });
 
 test('concurrent creations with the same prompt each get their own conversation', async () => {

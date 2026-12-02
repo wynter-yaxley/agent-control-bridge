@@ -24,6 +24,8 @@ export interface Conversation {
   kind: Kind;
   title: string;
   status: Status;
+  /** Why an active Codex conversation is waiting, e.g. `waitingOnApproval` or `waitingOnUserInput`. */
+  waitingFor: string[];
   cwd: string | null;
   /** Oldest first. */
   turns: Turn[];
@@ -76,6 +78,35 @@ export function promptOf(turn: AppTurn): Prompt | null {
 }
 
 /**
+ * Whether the app replaced the turn's opening item or final reply with a summary stub to keep a
+ * multi-turn read within its size budget (recoverable by reading that single turn). A genuinely
+ * >20k truncated delegation still carries `output` text and is not a stub.
+ */
+export function hasBudgetStub(turn: AppTurn): boolean {
+  return isOpeningStub(turn) || stubbedAnswers(turn).length > 0;
+}
+
+export function isOpeningStub(turn: AppTurn): boolean {
+  const first = turn.items[0];
+  if (!first) return false;
+  if (first.type === 'functionCallOutput') return first.truncated === true && first.output === undefined;
+  if (first.type === 'userMessage') {
+    return first.truncated === true && (!Array.isArray(first.content) || first.content.length === 0);
+  }
+  return false;
+}
+
+function stubbedAnswers(turn: AppTurn): Json[] {
+  return turn.items.filter(
+    (item) =>
+      item.type === 'agentMessage' &&
+      item.phase !== 'commentary' &&
+      item.truncated === true &&
+      typeof item.text !== 'string',
+  );
+}
+
+/**
  * Whether the turn was opened by exactly `text` (already normalized). A shortened prompt
  * proves nothing either way, so it never matches; ACB keeps its own prompts short enough to
  * be read back whole.
@@ -92,13 +123,21 @@ export function toTurn(turn: AppTurn): Turn {
       item.type === 'agentMessage' && item.phase !== 'commentary' && typeof item.text === 'string' && item.text.trim(),
   );
   const written = answers.filter((item) => !PAGE_REFERENCE.test(String(item.text)));
+  const previews = !answers.length
+    ? stubbedAnswers(turn).filter((item) => typeof item.preview === 'string' && item.preview.trim())
+    : [];
+  const reply = written.length
+    ? written.map((item) => String(item.text)).join('\n\n')
+    : previews.length
+      ? previews.map((item) => String(item.preview)).join('\n\n')
+      : null;
   return {
     turnId: turn.id,
     status: turn.status,
     prompt: prompt?.text || null,
-    reply: written.length ? written.map((item) => String(item.text)).join('\n\n') : null,
-    replyOnPage: !written.length && answers.length > 0,
-    truncated: prompt?.complete === false || written.some((item) => item.truncated === true),
+    reply,
+    replyOnPage: !written.length && !previews.length && answers.length > 0,
+    truncated: prompt?.complete === false || written.some((item) => item.truncated === true) || previews.length > 0,
     error: errorText(turn.error),
   };
 }
@@ -109,6 +148,7 @@ export function toConversation(page: ThreadPage): Conversation {
     kind: page.kind,
     title: page.title,
     status: statusOf(page),
+    waitingFor: page.status === 'active' ? [...page.activeFlags] : [],
     cwd: page.cwd,
     turns: page.turns.map(toTurn).reverse(),
     nextCursor: page.nextCursor,

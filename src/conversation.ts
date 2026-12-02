@@ -1,7 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { App, AppTurn, Kind } from './desktop.ts';
+import type { App, AppTurn, Json, Kind } from './desktop.ts';
 import { AcbError } from './errors.ts';
-import { normalize, opensWith, statusOf, type Turn, toTurn } from './turns.ts';
+import { hasBudgetStub, normalize, opensWith, promptOf, statusOf, type Turn, toTurn } from './turns.ts';
+
+/** Safety bound on backward `nextItemCursor` pagination inside a single turn. */
+const MAX_ITEM_HOPS = 32;
 
 export interface WaitOptions {
   /** When to stop waiting for the reply (epoch milliseconds). */
@@ -156,7 +159,10 @@ async function decide(app: App, kind: Kind, threadId: string, text: string, opti
     );
   }
   const chain = stateOf(app).chains.get(threadId);
-  const last = before.turns[0];
+  let last = before.turns[0];
+  if (!chain && last && (hasBudgetStub(last) || (Boolean(last.nextItemCursor) && promptOf(last) === null))) {
+    [last] = await hydrateTurns(app, threadId, [last]);
+  }
   const after = chain ? chain.after : last?.id;
   const occurrence = chain?.messages.filter((message) => message.prompt === text).length ?? 0;
   const newest = chain?.messages.at(-1);
@@ -314,7 +320,9 @@ async function turnsAfter(app: App, threadId: string, after: string | undefined)
   };
   let { page, end } = await read(3);
   if ((after === undefined || end < 0) && page.nextCursor) ({ page, end } = await read(10));
-  return end < 0 ? undefined : page.turns.slice(0, end).reverse();
+  if (end < 0) return undefined;
+  const recent = await hydrateTurns(app, threadId, page.turns.slice(0, end));
+  return recent.reverse();
 }
 
 /** Turn `turnId`, read in full. It looks at most ten turns back. */
@@ -322,9 +330,81 @@ async function turnById(app: App, threadId: string, turnId: string): Promise<App
   for (const turns of [3, 10]) {
     const page = await app.readThread(threadId, { turns });
     const found = page.turns.find((turn) => turn.id === turnId);
-    if (found || !page.nextCursor) return found;
+    if (found) return (await hydrateTurns(app, threadId, [found]))[0];
+    if (!page.nextCursor) return undefined;
   }
   return undefined;
+}
+
+function needsItems(turn: AppTurn): boolean {
+  return Boolean(turn.nextItemCursor) && promptOf(turn) === null;
+}
+
+/**
+ * Recovers missing opening prompts for turns whose head was trimmed (`nextItemCursor`) or
+ * replaced by a multi-turn response-budget stub. Short turns return with zero extra calls.
+ */
+export async function hydrateTurns(
+  app: App,
+  threadId: string,
+  turns: AppTurn[],
+  pageCursor?: string,
+): Promise<AppTurn[]> {
+  if (!turns.some((turn) => hasBudgetStub(turn) || needsItems(turn))) return turns;
+
+  let hydrated = [...turns];
+  const stubIds = new Set(hydrated.filter(hasBudgetStub).map((turn) => turn.id));
+  if (stubIds.size > 0) {
+    const recovered = new Map<string, AppTurn>();
+    let cursor = pageCursor;
+    for (let step = 0; step < Math.max(hydrated.length + 2, 10) && recovered.size < stubIds.size; step++) {
+      const single = await app.readThread(threadId, { turns: 1, ...(cursor ? { cursor } : {}) });
+      const candidate = single.turns[0];
+      if (!candidate) break;
+      if (stubIds.has(candidate.id)) recovered.set(candidate.id, candidate);
+      if (!single.nextCursor) break;
+      cursor = single.nextCursor;
+    }
+    hydrated = hydrated.map((turn) => recovered.get(turn.id) ?? turn);
+  }
+
+  return Promise.all(hydrated.map((turn) => (needsItems(turn) ? prependOpeningItem(app, threadId, turn) : turn)));
+}
+
+async function prependOpeningItem(app: App, threadId: string, turn: AppTurn): Promise<AppTurn> {
+  let cursor = turn.nextItemCursor;
+  let earliest: Json[] = [];
+  for (let hop = 0; hop < MAX_ITEM_HOPS && cursor; hop++) {
+    const chunk = await app.readTurnItems(threadId, cursor);
+    if (chunk.items.length > 0) earliest = chunk.items;
+    cursor = chunk.nextItemCursor;
+  }
+  if (cursor || !earliest.length) return turn;
+  return { ...turn, items: [earliest[0], ...turn.items], nextItemCursor: null };
+}
+
+/** Renames a ChatGPT or Codex conversation in the desktop app. */
+export async function renameConversation(
+  app: App,
+  id: string,
+  title: string,
+): Promise<{ id: string; kind: Kind; title: string }> {
+  const clean = title.trim();
+  if (!clean) throw new AcbError('INPUT', 'Title must not be empty');
+  const page = await app.readThread(id, { outputs: false });
+  await app.setTitle(id, page.kind, clean);
+  return { id, kind: page.kind, title: clean };
+}
+
+/** Archives or restores a ChatGPT or Codex conversation in the desktop app. */
+export async function archiveConversation(
+  app: App,
+  id: string,
+  archived: boolean,
+): Promise<{ id: string; kind: Kind; archived: boolean }> {
+  const page = await app.readThread(id, { outputs: false });
+  await app.setArchived(id, page.kind, archived);
+  return { id, kind: page.kind, archived };
 }
 
 /**
