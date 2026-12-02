@@ -45,6 +45,8 @@ export interface AppTurn {
   status: string;
   error: unknown;
   items: Json[];
+  /** Present when the turn has older items not returned in this batch. */
+  nextItemCursor?: string | null;
 }
 
 export interface ThreadPage {
@@ -101,11 +103,13 @@ export interface DesktopOptions {
 export class Desktop {
   readonly #send: Transport;
   readonly #codexHome: string;
+  readonly #pinnedCaller: boolean;
   #caller: string | undefined;
 
   constructor(options: DesktopOptions) {
     this.#send = options.transport;
     this.#caller = options.caller;
+    this.#pinnedCaller = options.caller !== undefined;
     this.#codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), '.codex');
   }
 
@@ -132,6 +136,27 @@ export class Desktop {
   }
 
   async call(tool: string, args: Json, caller?: string): Promise<Json> {
+    const activeCaller = caller ?? (await this.caller());
+    try {
+      return await this.#invoke(tool, args, activeCaller);
+    } catch (error) {
+      if (
+        !(error instanceof AcbError) ||
+        error.code !== 'PROTOCOL' ||
+        error.details.refused !== true ||
+        caller !== undefined ||
+        this.#pinnedCaller
+      ) {
+        throw error;
+      }
+      if (this.#caller === activeCaller) this.#caller = undefined;
+      const fresh = await this.caller();
+      if (fresh === activeCaller) throw error;
+      return this.#invoke(tool, args, fresh);
+    }
+  }
+
+  async #invoke(tool: string, args: Json, caller: string): Promise<Json> {
     const id = randomUUID();
     const response = await this.#send({
       jsonrpc: '2.0',
@@ -141,7 +166,7 @@ export class Desktop {
         namespace: 'codex_app',
         tool,
         arguments: args,
-        threadId: caller ?? (await this.caller()),
+        threadId: caller,
         callId: `acb-${randomUUID()}`,
         turnId: `acb-${randomUUID()}`,
         callerSource: 'codex',
@@ -213,8 +238,31 @@ export class Desktop {
         status: String(turn.status),
         error: turn.error ?? null,
         items: rows(turn.items),
+        nextItemCursor: typeof turn.nextItemCursor === 'string' && turn.nextItemCursor ? turn.nextItemCursor : null,
       })),
       nextCursor: page.hasMore === true && typeof page.nextCursor === 'string' ? page.nextCursor : null,
+    };
+  }
+
+  /** Older items within one turn, from an itemCursor returned by read_thread. */
+  async readTurnItems(
+    id: string,
+    itemCursor: string,
+    options: { outputs?: boolean } = {},
+  ): Promise<{ items: Json[]; nextItemCursor: string | null }> {
+    const outputs = options.outputs ?? true;
+    const result = await this.call('read_thread', {
+      threadId: id,
+      includeOutputs: outputs,
+      maxOutputCharsPerItem: outputs ? 20_000 : 0,
+      itemCursor,
+    });
+    if (typeof result.threadId === 'string' && result.threadId !== id) {
+      throw new AcbError('PROTOCOL', 'The desktop app returned a different conversation');
+    }
+    return {
+      items: rows(result.items),
+      nextItemCursor: typeof result.nextItemCursor === 'string' && result.nextItemCursor ? result.nextItemCursor : null,
     };
   }
 
@@ -251,6 +299,7 @@ export type App = Pick<
   | 'listThreads'
   | 'listProjects'
   | 'readThread'
+  | 'readTurnItems'
   | 'sendMessage'
   | 'createThread'
   | 'setTitle'

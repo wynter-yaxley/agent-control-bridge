@@ -212,32 +212,53 @@ export function refuseNamesake(inventory: Inventory, conversationId: string, tit
   }
 }
 
+/** Serializes new ChatGPT creations per app so `recognize()` never steals another creation's thread without holding `page.run()`. */
+const createLocks = new WeakMap<App, Promise<unknown>>();
+
+function exclusiveCreate<T>(app: App, task: () => Promise<T>): Promise<T> {
+  const result = (createLocks.get(app) ?? Promise.resolve()).then(task);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  createLocks.set(app, tail);
+  void tail.then(() => createLocks.get(app) === tail && createLocks.delete(app));
+  return result;
+}
+
 /**
- * Starts a ChatGPT conversation with `prompt` and returns its first reply. The app has no
- * tool for this, so the window is used: it shows an existing ChatGPT conversation (which
- * puts it in ChatGPT mode), opens a new chat and sends the prompt. The new conversation is
- * then recognized in the app's list by its first message. Creations run one at a time, so
- * each recognizes only its own conversation.
+ * Starts a ChatGPT conversation with `prompt` and returns its first reply (or null when
+ * `wait: false`). The app has no tool for this, so the window is used: it shows an existing
+ * ChatGPT conversation (which puts it in ChatGPT mode), opens a new chat and sends the prompt,
+ * then releases the page lock while waiting for the app to list the new conversation.
+ * Creations run one at a time, so each recognizes only its own conversation.
  */
 export async function createGpt(
   app: App,
   page: Page,
-  request: { prompt: string; title?: string },
+  request: { prompt: string; title?: string; wait?: boolean },
   options: WaitOptions,
-): Promise<{ conversationId: string; title: string; turn: Turn } & PageRead> {
+): Promise<{ conversationId: string; title: string; turn: Turn | null } & PageRead> {
   const prompt = normalize(request.prompt);
-  const conversationId = await page.run(async () => {
+  const conversationId = await exclusiveCreate(app, async () => {
     const known = chatgptThreads(await app.listThreads());
     if (!known.length) throw new AcbError('WINDOW', 'Start one ChatGPT conversation in the desktop app first');
-    const giveBack = await page.holdForeground();
-    try {
-      await app.show(known[0].id);
-      await page.startChat(prompt);
-    } finally {
-      await giveBack();
-    }
+    await page.run(async () => {
+      const giveBack = await page.holdForeground();
+      try {
+        await app.show(known[0].id);
+        await page.startChat(prompt);
+      } finally {
+        await giveBack();
+      }
+    });
     return recognize(app, new Set(known.map((thread) => thread.id)), prompt, options.deadline);
   });
+  if (request.wait === false) {
+    if (request.title) await app.setTitle(conversationId, 'chatgpt', request.title).catch(() => undefined);
+    const { title } = await app.readThread(conversationId, { outputs: false });
+    return { conversationId, title, turn: null };
+  }
   const turn = await waitForTurn(app, conversationId, prompt, { after: undefined, occurrence: 0 }, options);
   // ChatGPT names a new conversation after its first reply, so the title is set afterwards.
   if (request.title) await setTitle(app, conversationId, request.title);

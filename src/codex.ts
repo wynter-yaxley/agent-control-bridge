@@ -1,5 +1,5 @@
 import { type Page, SHOW_MS } from './chatgpt.ts';
-import { type Sent, sendPrompt, type WaitOptions, waitForTurn } from './conversation.ts';
+import { hydrateTurns, type Sent, sendPrompt, type WaitOptions, waitForTurn } from './conversation.ts';
 import type { App, CreateTarget, ThreadPage, ThreadSummary } from './desktop.ts';
 import { AcbError } from './errors.ts';
 import { type Approval, type ApprovalCard, approvalOf } from './helper.ts';
@@ -44,7 +44,8 @@ export async function readCodex(
 ): Promise<Conversation> {
   const page = await app.readThread(threadId, options);
   if (page.kind !== 'codex') throw new AcbError('INPUT', 'This is a ChatGPT conversation: use acb_gpt_read');
-  return toConversation(page);
+  const turns = await hydrateTurns(app, threadId, page.turns, options.cursor);
+  return toConversation({ ...page, turns });
 }
 
 /** The conversation delegates the message to itself, so no other conversation is named in it. */

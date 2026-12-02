@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { App, AppTurn, CreateTarget, Inventory, Kind, Project, ThreadPage } from '../src/desktop.ts';
+import type { App, AppTurn, CreateTarget, Inventory, Json, Kind, Project, ThreadPage } from '../src/desktop.ts';
 import { AcbError } from '../src/errors.ts';
 
 export interface FakeThread {
@@ -54,6 +54,10 @@ export class FakeApp implements App {
   lostAnswer: AcbError | null = null;
   /** Called after every read, with the number of reads so far. */
   afterRead: ((reads: number) => void) | null = null;
+  /** Simulates `read_thread` trimming turns to the newest `maxItemsPerTurn` items with `nextItemCursor`. */
+  maxItemsPerTurn: number | undefined = undefined;
+  /** Simulates multi-turn size budgets replacing opening items with stubs after this many turns. */
+  truncateOutputsAfterTurns: number | undefined = undefined;
   #reads = 0;
   answerAfterReads = 1;
   answer: string | ((thread: FakeThread) => void) = 'ok';
@@ -98,9 +102,26 @@ export class FakeApp implements App {
     if (options.outputs === false) this.#progress(thread);
     const start = Number(options.cursor ?? 0);
     const end = start + (options.turns ?? 1);
-    const turns = thread.turns
-      .slice(start, end)
-      .map((turn) => (options.outputs === false ? withoutText(turn) : structuredClone(turn)));
+    const turns = thread.turns.slice(start, end).map((turn, index) => {
+      if (options.outputs === false) return withoutText(turn);
+      let cloned = structuredClone(turn);
+      if (
+        this.truncateOutputsAfterTurns !== undefined &&
+        (options.turns ?? 1) > 1 &&
+        index >= this.truncateOutputsAfterTurns
+      ) {
+        cloned = stubbedTurn(cloned);
+      }
+      if (this.maxItemsPerTurn !== undefined && cloned.items.length > this.maxItemsPerTurn) {
+        const cut = cloned.items.length - this.maxItemsPerTurn;
+        return {
+          ...cloned,
+          items: cloned.items.slice(cut),
+          nextItemCursor: JSON.stringify({ turnId: cloned.id, before: cut }),
+        };
+      }
+      return cloned;
+    });
     const page = {
       id,
       kind: thread.kind,
@@ -113,6 +134,27 @@ export class FakeApp implements App {
     };
     this.afterRead?.(++this.#reads);
     return page;
+  }
+
+  async readTurnItems(
+    id: string,
+    itemCursor: string,
+    options: { outputs?: boolean } = {},
+  ): Promise<{ items: Json[]; nextItemCursor: string | null }> {
+    const thread = this.#get(id);
+    const parsed = JSON.parse(itemCursor) as { turnId: string; before: number };
+    const turn = thread.turns.find((entry) => entry.id === parsed.turnId);
+    if (!turn) throw new AcbError('NOT_FOUND', `No turn found for ${parsed.turnId}`);
+    const pageSize = this.maxItemsPerTurn ?? turn.items.length;
+    const end = Math.max(0, parsed.before);
+    const start = Math.max(0, end - pageSize);
+    const items = turn.items
+      .slice(start, end)
+      .map((item) => (options.outputs === false ? withoutItemText(item) : structuredClone(item)));
+    return {
+      items,
+      nextItemCursor: start > 0 ? JSON.stringify({ turnId: turn.id, before: start }) : null,
+    };
   }
 
   async sendMessage(id: string, prompt: string, caller?: string): Promise<void> {
@@ -189,12 +231,39 @@ export class FakeApp implements App {
 
 /** The app drops message text and delegated prompts when outputs are excluded. */
 function withoutText(turn: AppTurn): AppTurn {
+  return { ...turn, items: turn.items.map(withoutItemText) };
+}
+
+function withoutItemText(item: Json): Json {
+  if (item.type === 'functionCallOutput') return { type: item.type, name: item.name };
+  if (item.type === 'userMessage') return { type: item.type, content: [] };
+  return { ...item, text: '' };
+}
+
+function stubbedTurn(turn: AppTurn): AppTurn {
   return {
     ...turn,
-    items: turn.items.map((item) => {
-      if (item.type === 'functionCallOutput') return { type: item.type, name: item.name };
-      if (item.type === 'userMessage') return { type: item.type, content: [] };
-      return { ...item, text: '' };
+    items: turn.items.map((item, index) => {
+      if (index === 0 && item.type === 'functionCallOutput') {
+        return {
+          id: item.id ?? 'fco-stub',
+          type: 'functionCallOutput',
+          truncated: true,
+          preview: 'send_message_to_thread',
+        };
+      }
+      if (index === 0 && item.type === 'userMessage') {
+        return { id: item.id ?? 'um-stub', type: 'userMessage', truncated: true, content: [] };
+      }
+      if (item.type === 'agentMessage' && item.phase !== 'commentary' && typeof item.text === 'string') {
+        return {
+          id: item.id ?? 'msg-stub',
+          type: 'agentMessage',
+          truncated: true,
+          preview: item.text.slice(0, 10),
+        };
+      }
+      return item;
     }),
   };
 }

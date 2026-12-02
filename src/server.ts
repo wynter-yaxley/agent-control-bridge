@@ -3,6 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import * as z from 'zod/v4';
 import { createGpt, listGpt, type Page, readGpt, sendGpt, show } from './chatgpt.ts';
 import { answerApproval, createCodex, listCodex, readApproval, readCodex, sendCodex } from './codex.ts';
+import { archiveConversation, renameConversation } from './conversation.ts';
 import { type App, UUID } from './desktop.ts';
 import { toAcbError } from './errors.ts';
 import { readHistory } from './history.ts';
@@ -40,6 +41,7 @@ const CREATE = { readOnlyHint: false, destructiveHint: false, idempotentHint: fa
 
 export function createServer({ app, page, version, timeoutMs }: Services): McpServer {
   const server = new McpServer({ name: 'agent-control-bridge', version }, { instructions: INSTRUCTIONS });
+  const startedAt = new Date().toISOString();
   // A send waits for its reply until this deadline; reading the reply from the page fits in it too.
   const deadline = () => Date.now() + timeoutMs;
   const waiting = (wait: boolean | undefined) => ({ wait: wait ?? true, deadline: deadline() });
@@ -56,7 +58,14 @@ export function createServer({ app, page, version, timeoutMs }: Services): McpSe
       answer(async () => {
         const started = Date.now();
         await app.listProjects();
-        return { version, app: 'reachable', latencyMs: Date.now() - started, caller: await app.caller() };
+        return {
+          version,
+          app: 'reachable',
+          latencyMs: Date.now() - started,
+          caller: await app.caller(),
+          pid: process.pid,
+          startedAt,
+        };
       }),
   );
 
@@ -89,6 +98,29 @@ export function createServer({ app, page, version, timeoutMs }: Services): McpSe
   );
 
   server.registerTool(
+    'acb_rename',
+    {
+      title: 'Rename conversation',
+      description: 'Rename a ChatGPT or Codex conversation in the desktop app. Does not touch the window or focus.',
+      inputSchema: { id: id('Conversation'), title },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    (args) => answer(() => renameConversation(app, args.id, args.title)),
+  );
+
+  server.registerTool(
+    'acb_archive',
+    {
+      title: 'Archive or restore conversation',
+      description:
+        'Archive or restore (unarchive) a ChatGPT or Codex conversation in the desktop app. Does not touch the window or focus.',
+      inputSchema: { id: id('Conversation'), archived: z.boolean().describe('true to archive, false to restore') },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    (args) => answer(() => archiveConversation(app, args.id, args.archived)),
+  );
+
+  server.registerTool(
     'acb_codex_list',
     {
       title: 'List Codex conversations',
@@ -105,7 +137,7 @@ export function createServer({ app, page, version, timeoutMs }: Services): McpSe
     {
       title: 'Read Codex conversation',
       description:
-        'Read a Codex conversation: its status (idle, running, needsUser) and the prompt and final reply of its newest turns, oldest first.',
+        'Read a Codex conversation: its status (idle, running, needsUser), waitingFor (e.g. waitingOnApproval or waitingOnUserInput when needsUser), and the prompt and final reply of its newest turns, oldest first.',
       inputSchema: { threadId: id('Codex conversation'), turns, cursor },
       annotations: READ,
     },
@@ -239,11 +271,11 @@ export function createServer({ app, page, version, timeoutMs }: Services): McpSe
     {
       title: 'Start ChatGPT conversation',
       description:
-        'Start a ChatGPT conversation with a first prompt and return its reply. The only tool that brings the ChatGPT window to the front: the app has no other way to open a new chat. No keystrokes are sent.',
-      inputSchema: { prompt, title: title.optional() },
+        'Start a ChatGPT conversation with a first prompt and return its reply (or turn: null with wait: false). The only tool that brings the ChatGPT window to the front for a moment: the app has no other way to open a new chat. No keystrokes are sent. Note: a title passed with wait: false may be overwritten once ChatGPT auto-titles the first reply; use acb_rename afterwards if needed.',
+      inputSchema: { prompt, title: title.optional(), wait },
       annotations: CREATE,
     },
-    (args) => answer(() => createGpt(app, page, args, { deadline: deadline() })),
+    (args) => answer(() => createGpt(app, page, { ...args, wait: args.wait ?? true }, { deadline: deadline() })),
   );
 
   server.registerTool(

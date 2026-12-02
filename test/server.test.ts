@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from '../src/server.ts';
-import { CODEX, FakeApp, userTurn } from './fake-app.ts';
+import { CODEX, FakeApp, GPT, userTurn } from './fake-app.ts';
 
 async function connect(app = new FakeApp(), queued: string[] = []) {
   const page = {
@@ -35,6 +35,7 @@ const text = (result: Awaited<ReturnType<Client['callTool']>>) =>
 test('the server offers one tool per operation, with read-only ones marked', async () => {
   const { tools } = await (await connect()).listTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    'acb_archive',
     'acb_codex_approval',
     'acb_codex_approval_answer',
     'acb_codex_create',
@@ -48,6 +49,7 @@ test('the server offers one tool per operation, with read-only ones marked', asy
     'acb_gpt_send',
     'acb_open',
     'acb_projects',
+    'acb_rename',
     'acb_status',
   ]);
   const readOnly = tools.filter((tool) => tool.annotations?.readOnlyHint).map((tool) => tool.name);
@@ -89,4 +91,52 @@ test('showing a conversation waits for the page operations already queued', asyn
   await (await connect(app, queued)).callTool({ name: 'acb_open', arguments: { id: CODEX } });
   assert.deepEqual(queued, ['page']);
   assert.deepEqual(app.shown, [CODEX]);
+});
+
+test('acb_status reports process pid and startedAt', async () => {
+  const status = text(await (await connect()).callTool({ name: 'acb_status', arguments: {} }));
+  assert.equal(status.app, 'reachable');
+  assert.equal(status.pid, process.pid);
+  assert.equal(typeof status.startedAt, 'string');
+});
+
+test('acb_rename and acb_archive manage both Codex and ChatGPT conversations without page ops', async () => {
+  const app = new FakeApp();
+  app.add({ id: CODEX, kind: 'codex', title: 'Old' });
+  app.add({ id: GPT, kind: 'chatgpt', title: 'Chat' });
+  const queued: string[] = [];
+  const client = await connect(app, queued);
+  const renamed = text(await client.callTool({ name: 'acb_rename', arguments: { id: CODEX, title: 'Renamed Task' } }));
+  assert.deepEqual(renamed, { id: CODEX, kind: 'codex', title: 'Renamed Task' });
+  const archived = text(await client.callTool({ name: 'acb_archive', arguments: { id: GPT, archived: true } }));
+  assert.deepEqual(archived, { id: GPT, kind: 'chatgpt', archived: true });
+  assert.deepEqual(queued, []);
+});
+
+test('acb_gpt_create supports wait: false', async () => {
+  const app = new FakeApp();
+  app.add({ id: GPT, kind: 'chatgpt', title: 'Seed' });
+  app.answerAfterReads = Number.POSITIVE_INFINITY;
+  const page = {
+    run: <T>(task: () => Promise<T>) => task(),
+    holdForeground: async () => async () => {},
+    pageState: async () => null,
+    launch: async () => false,
+    raise: async () => async () => {},
+    scroll: async () => true,
+    reveal: async () => true,
+    readReply: async () => '',
+    startChat: async (prompt: string) => {
+      app.start(app.add({ id: '6adc9087-70c4-83e8-8f06-000000000001', kind: 'chatgpt', title: 'New' }), prompt);
+    },
+    approval: async () => null,
+    press: async () => {},
+  };
+  const server = createServer({ app, page, version: '0.0.0', timeoutMs: 1000 });
+  const client = new Client({ name: 'test', version: '0' });
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  const result = text(await client.callTool({ name: 'acb_gpt_create', arguments: { prompt: 'Hello', wait: false } }));
+  assert.equal(result.conversationId, '6adc9087-70c4-83e8-8f06-000000000001');
+  assert.equal(result.turn, null);
 });

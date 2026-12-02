@@ -117,6 +117,8 @@ const LABELS = {
   allowAlways: '始终允许',
 };
 const REQUEST_TIMEOUT_MS = 30_000;
+/** Compose polls for mode, blank page, value write and send button sequentially (~25 s budget). */
+const COMPOSE_TIMEOUT_MS = 45_000;
 /** How long a reply may take to show on the page. */
 export const READ_TIMEOUT_MS = 20_000;
 
@@ -374,23 +376,23 @@ export class WindowsHelper {
 
   /** Opens a new chat in the ChatGPT-mode window and sends `prompt`. */
   async startChat(prompt: string): Promise<void> {
-    await this.#request({ op: 'compose', prompt });
+    await this.#request({ op: 'compose', prompt }, COMPOSE_TIMEOUT_MS);
   }
 
   /** One request at a time: the helper answers the lines it reads in order. */
-  #request(message: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const result = this.#requests.then(() => this.#exchange(message));
+  #request(message: Record<string, unknown>, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Record<string, unknown>> {
+    const result = this.#requests.then(() => this.#exchange(message, timeoutMs));
     this.#requests = result.catch(() => undefined);
     return result;
   }
 
-  async #exchange(message: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async #exchange(message: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
     if (process.platform !== 'win32')
       throw new AcbError('UNAVAILABLE', 'The ChatGPT window can only be used on Windows');
     if (!this.#child) this.#start();
     const child = this.#child as ChildProcess;
     const line = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => fail('The Windows helper did not answer in time'), REQUEST_TIMEOUT_MS);
+      const timer = setTimeout(() => fail('The Windows helper did not answer in time'), timeoutMs);
       const stopped = () => fail('The Windows helper stopped');
       const fail = (reason: string) => {
         done();

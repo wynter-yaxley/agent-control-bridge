@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { type Live, sendPrompt, waitForTurn } from '../src/conversation.ts';
+import { archiveConversation, type Live, renameConversation, sendPrompt, waitForTurn } from '../src/conversation.ts';
 import { AcbError } from '../src/errors.ts';
 import { CODEX, FakeApp, GPT, userTurn } from './fake-app.ts';
 
@@ -292,4 +292,66 @@ test('a message of unknown outcome that can no longer be matched is never sent a
     app.sent.map((entry) => entry.prompt),
     ['Q', 'Something else'],
   );
+});
+
+test('a deep turn exceeding the 32-item page reconciles and completes instead of wedging BUSY', async () => {
+  const app = new FakeApp();
+  const thread = app.add({ id: CODEX, kind: 'codex' });
+  app.maxItemsPerTurn = 4;
+  app.answer = (current) => {
+    const toolSteps = Array.from({ length: 12 }, (_, index) => ({ type: 'commandExecution', text: `step-${index}` }));
+    current.turns[0].items.push(...toolSteps, {
+      type: 'agentMessage',
+      phase: 'final_answer',
+      text: 'deep reply',
+    });
+    current.turns[0].status = 'completed';
+    current.status = 'idle';
+  };
+  const first = await sendPrompt(app, 'codex', CODEX, 'Deep task', { ...fast, caller: CODEX });
+  assert.equal(first.turn?.reply, 'deep reply');
+  // Sending the same prompt again deduplicates via nextItemCursor hydration rather than resending.
+  const repeated = await sendPrompt(app, 'codex', CODEX, 'Deep task', { ...fast, caller: CODEX });
+  assert.equal(repeated.alreadySent, true);
+  assert.equal(app.sent.length, 1);
+
+  // Sending wait:false on a deep turn then another turn afterwards reconciles cleanly without BUSY.
+  const asyncFirst = await sendPrompt(app, 'codex', CODEX, 'Async deep', { ...fast, wait: false, caller: CODEX });
+  assert.equal(asyncFirst.turn, null);
+  app.answer(thread);
+  const second = await sendPrompt(app, 'codex', CODEX, 'Follow up', { ...fast, caller: CODEX });
+  assert.equal(second.alreadySent, false);
+  assert.equal(second.turn?.reply, 'deep reply');
+});
+
+test('a multi-turn response-budget stub reconciles cleanly when re-read as a single turn', async () => {
+  const app = new FakeApp();
+  const thread = app.add({ id: CODEX, kind: 'codex' });
+  app.truncateOutputsAfterTurns = 1;
+  await sendPrompt(app, 'codex', CODEX, 'First prompt', { ...fast, wait: false, caller: CODEX });
+  thread.turns[0].status = 'completed';
+  thread.turns[0].items.push({ type: 'agentMessage', phase: 'final_answer', text: 'first done' });
+  // Simulate a third-party turn landing on top so First prompt moves to index 1 (stubbed in turns:3).
+  thread.turns.unshift(userTurn('foreign', 'Other prompt', 'other done'));
+  thread.status = 'idle';
+  const next = await sendPrompt(app, 'codex', CODEX, 'Next prompt', { ...fast, caller: CODEX });
+  assert.equal(next.alreadySent, false);
+  assert.equal(next.turn?.reply, 'ok');
+});
+
+test('renameConversation and archiveConversation pass the detected kind and validate errors', async () => {
+  const app = new FakeApp();
+  app.add({ id: CODEX, kind: 'codex', title: 'Old' });
+  app.add({ id: GPT, kind: 'chatgpt', title: 'Chat' });
+  assert.deepEqual(await renameConversation(app, CODEX, '  New Title  '), {
+    id: CODEX,
+    kind: 'codex',
+    title: 'New Title',
+  });
+  assert.equal(app.threads.get(CODEX)?.title, 'New Title');
+  assert.deepEqual(await archiveConversation(app, GPT, true), { id: GPT, kind: 'chatgpt', archived: true });
+  assert.equal(app.threads.get(GPT)?.archived, true);
+  assert.deepEqual(await archiveConversation(app, GPT, false), { id: GPT, kind: 'chatgpt', archived: false });
+  assert.equal(app.threads.get(GPT)?.archived, false);
+  await assert.rejects(renameConversation(app, '01a16d92-0000-7000-8000-000000000999', 'X'), code('NOT_FOUND'));
 });

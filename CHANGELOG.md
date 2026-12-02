@@ -2,6 +2,13 @@
 
 Versions follow Semantic Versioning. Desktop behavior is verified manually on Windows (`npm run smoke`); unit tests use mocks.
 
+## Unreleased
+
+- Fixed permanent `BUSY` wedging on deep Codex turns (> 32 items) and multi-turn response-budget summary stubs (including truncated reply stubs) by paginating `nextItemCursor` on demand and re-reading stubbed turns cleanly (`src/desktop.ts`, `src/turns.ts`, `src/conversation.ts`, `src/codex.ts`).
+- Stopped `acb_gpt_create` from holding the shared `page.run` window lock while polling `recognize()`, serializing creations on a separate lock and adding `wait?: boolean`.
+- Coalesced concurrent pipe discovery in `pipeTransport`, refreshed stale auto-discovered callers on JSON-RPC refusal in `Desktop`, and increased `compose` helper timeout to 45 s.
+- Added `acb_rename` and `acb_archive` tools, `waitingFor` (`activeFlags`) on conversation reads, and `pid` / `startedAt` diagnostics on `acb_status`.
+
 ## 0.8.0
 
 - New `acb_codex_approval { threadId }`: what Codex waits for the user to approve, read from the approval card on the page (title, question, buttons with `kind` deny / allow / other). Without a pending approval (`status` is not `needsUser`) it returns `status: none` and does not touch the page. So that it works while the user is away, it opens a window closed in the tray and raises a covered one for the read, as `acb_gpt_history` does, and puts it back.

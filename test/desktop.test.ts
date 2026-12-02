@@ -132,6 +132,81 @@ test('a list without its rows is a protocol error, and kinds the app could not l
   assert.deepEqual(inventory.unavailable, ['chatgpt']);
 });
 
+test('readThread preserves nextItemCursor and readTurnItems paginates older turn items', async () => {
+  const requests: Json[] = [];
+  const app = new Desktop({
+    caller: CALLER,
+    transport: answering((request) => {
+      requests.push(request);
+      const args = (request.params as Json).arguments as Json;
+      if (args.itemCursor) {
+        return ok({
+          threadId: CODEX,
+          turnId: 't1',
+          items: [
+            { type: 'functionCallOutput', output: { text: '<codex_delegation><input>hi</input></codex_delegation>' } },
+          ],
+          nextItemCursor: null,
+        });
+      }
+      return ok({
+        thread: { id: CODEX, kind: 'codex', title: 'T', status: { type: 'idle', activeFlags: [] } },
+        page: { hasMore: false },
+        turns: [
+          { id: 't1', status: 'completed', items: [{ type: 'agentMessage', text: 'done' }], nextItemCursor: 'cur-1' },
+        ],
+      });
+    }),
+  });
+  const page = await app.readThread(CODEX);
+  assert.equal(page.turns[0].nextItemCursor, 'cur-1');
+  const older = await app.readTurnItems(CODEX, 'cur-1');
+  assert.equal(older.items.length, 1);
+  assert.equal(older.nextItemCursor, null);
+  assert.equal(((requests[1].params as Json).arguments as Json).itemCursor, 'cur-1');
+});
+
+test('stale auto-discovered caller refreshes once when refused; pinned caller stays fixed', async () => {
+  const FRESH = '01a16d92-2759-7d31-a091-000000000002';
+  const codexHome = mkdtempSync(join(tmpdir(), 'acb-refresh-'));
+  let activeThreads = [CALLER];
+  const writeIndex = (ids: string[]) =>
+    writeFileSync(join(codexHome, 'session_index.jsonl'), `${ids.map((id) => JSON.stringify({ id })).join('\n')}\n`);
+  writeIndex(activeThreads);
+
+  const calls: unknown[] = [];
+  let failOldCaller = false;
+  const app = new Desktop({
+    codexHome,
+    transport: answering((request) => {
+      const params = request.params as Json;
+      calls.push([params.tool, params.threadId]);
+      if (failOldCaller && params.threadId === CALLER) {
+        return { jsonrpc: '2.0', error: { code: -32000, message: 'Codex app tool request failed' } };
+      }
+      return ok({ projects: [] });
+    }),
+  });
+  assert.equal(await app.caller(), CALLER);
+  failOldCaller = true;
+  activeThreads = [CALLER, FRESH];
+  writeIndex(activeThreads);
+  assert.deepEqual(await app.listProjects(), []);
+  assert.equal(await app.caller(), FRESH);
+  assert.deepEqual(calls.slice(-3), [
+    ['list_projects', CALLER],
+    ['list_projects', FRESH],
+    ['list_projects', FRESH],
+  ]);
+
+  const pinned = new Desktop({
+    caller: CALLER,
+    codexHome,
+    transport: answering(() => ({ jsonrpc: '2.0', error: { code: -32000, message: 'Codex app tool request failed' } })),
+  });
+  await assert.rejects(pinned.listProjects(), code('PROTOCOL'));
+});
+
 function socketPath(): string {
   return process.platform === 'win32'
     ? `\\\\.\\pipe\\acb-test-${randomUUID()}`
@@ -188,6 +263,26 @@ test('a request that reached the app is never sent again', async () => {
     const send = pipeTransport(async () => path, 2000);
     await assert.rejects(send({ id: 1 }), code('PROTOCOL'));
     assert.equal(connections, 1);
+  } finally {
+    server.close();
+  }
+});
+
+test('concurrent calls coalesce pipe discovery into a single locate()', async () => {
+  const server = await frameServer((request) => ({ echo: request.id }));
+  let locates = 0;
+  try {
+    const send = pipeTransport(async () => {
+      locates++;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return server.path;
+    }, 2000);
+    const answers = await Promise.all([send({ id: 1 }), send({ id: 2 }), send({ id: 3 })]);
+    assert.equal(locates, 1);
+    assert.deepEqual(
+      answers.map((entry) => entry.echo),
+      [1, 2, 3],
+    );
   } finally {
     server.close();
   }

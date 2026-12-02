@@ -89,18 +89,34 @@ export function exchange(path: string, request: Json, timeoutMs: number): Promis
   });
 }
 
-/** A transport that finds the pipe once, and again when the app has restarted. */
+/** A transport that finds the pipe once, coalesces discovery, and retries only unsent requests. */
 export function pipeTransport(locate: () => Promise<string>, timeoutMs = 30_000): Transport {
   let pipe: string | undefined;
+  let locating: Promise<string> | undefined;
+  const resolvePipe = async (failed?: string): Promise<string> => {
+    if (pipe !== undefined && pipe !== failed) return pipe;
+    if (pipe === failed) pipe = undefined;
+    if (!locating) {
+      locating = locate()
+        .then((found) => {
+          pipe = found;
+          return found;
+        })
+        .finally(() => {
+          locating = undefined;
+        });
+    }
+    return locating;
+  };
   return async (request) => {
-    pipe ??= await locate();
+    const current = await resolvePipe();
     try {
-      return await exchange(pipe, request, timeoutMs);
+      return await exchange(current, request, timeoutMs);
     } catch (error) {
       // Only a request that never left can be repeated on a fresh pipe.
       if (!(error instanceof AcbError && error.details.notSent)) throw error;
-      pipe = await locate();
-      return exchange(pipe, request, timeoutMs);
+      const next = await resolvePipe(current);
+      return exchange(next, request, timeoutMs);
     }
   };
 }
